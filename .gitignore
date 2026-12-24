@@ -16,6 +16,7 @@ Win32/
 [Oo]bj/
 
 # Build artifacts
+artifacts/
 *.exe
 *.obj
 *.pdb
