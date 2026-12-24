@@ -1893,6 +1893,56 @@ namespace {
         return p;
     }
 
+    struct SystemFileView {
+        std::wstring system32, nativeAccess, wowDirectory;
+    };
+
+    const SystemFileView& StartupSystemFileView()
+    {
+        static const SystemFileView view = [] {
+            SystemFileView result;
+            wchar_t windows[MAX_PATH]{};
+            const UINT count = GetSystemWindowsDirectoryW(windows, ARRAYSIZE(windows));
+            if (!count || count >= ARRAYSIZE(windows)) return result;
+            std::wstring root(windows, count);
+            if (!root.empty() && root.back() == L'\\') root.pop_back();
+            result.system32 = root + L"\\System32";
+            result.nativeAccess = result.system32;
+            SYSTEM_INFO native{};
+            GetNativeSystemInfo(&native);
+            BOOL wow = FALSE;
+            const bool redirected = sizeof(void*) == 4 && IsWow64Process(GetCurrentProcess(), &wow) && wow;
+            const bool os64 = redirected || native.wProcessorArchitecture == PROCESSOR_ARCHITECTURE_AMD64 ||
+                native.wProcessorArchitecture == PROCESSOR_ARCHITECTURE_ARM64;
+            if (redirected || (sizeof(void*) == 4 && os64)) result.nativeAccess = root + L"\\Sysnative";
+            if (os64) {
+                wchar_t alternate[MAX_PATH]{};
+                const UINT length = GetSystemWow64DirectoryW(alternate, ARRAYSIZE(alternate));
+                if (length && length < ARRAYSIZE(alternate))
+                    result.wowDirectory.assign(alternate, length);
+            }
+            return result;
+        }();
+        return view;
+    }
+
+    bool InDirectory(const std::wstring& path, const std::wstring& dir)
+    {
+        return !dir.empty() && path.size() >= dir.size() &&
+            SameName(path.substr(0, dir.size()), dir) &&
+            (path.size() == dir.size() || path[dir.size()] == L'\\');
+    }
+
+    // The auditor inspects the native system directory, independently of its own
+    // bitness. Use the WOW64 alias only for file access; never rewrite the report.
+    std::wstring StartupReadPath(const std::wstring& path)
+    {
+        const auto& view = StartupSystemFileView();
+        if (InDirectory(path, view.system32))
+            return view.nativeAccess + path.substr(view.system32.size());
+        return path;
+    }
+
     // Only inspect plain local drive paths. Reject device/UNC paths, ADS, relative segments
     // and reparse points; no SearchPath, shortcut resolution, or network-file probing.
     enum class LocalPathState { Present, Missing, Unchecked };
@@ -1914,9 +1964,15 @@ namespace {
             if (stem == L"con" || stem == L"prn" || stem == L"aux" || stem == L"nul" ||
                 (stem.size() == 4 && (stem.compare(0, 3, L"com") == 0 || stem.compare(0, 3, L"lpt") == 0) &&
                     stem[3] >= L'1' && stem[3] <= L'9')) return LocalPathState::Unchecked;
-            const auto attr = GetFileAttributesW(path.substr(0, end).c_str());
+            const auto prefix = path.substr(0, end);
+            const auto access = StartupReadPath(prefix);
+            const auto attr = GetFileAttributesW(access.c_str());
             if (attr == INVALID_FILE_ATTRIBUTES) {
                 const auto error = GetLastError();
+                // Failure to inspect the virtual Sysnative root is not proof
+                // that a file below the native System32 directory is absent.
+                if (!SameName(access, prefix) && SameName(prefix, StartupSystemFileView().system32))
+                    return LocalPathState::Unchecked;
                 return KeyAbsent(error) ? LocalPathState::Missing : LocalPathState::Unchecked;
             }
             if (attr & FILE_ATTRIBUTE_REPARSE_POINT) return LocalPathState::Unchecked;
@@ -1964,7 +2020,8 @@ namespace {
     AclObservation FileAcl(const std::wstring& path, bool directory, DWORD mask)
     {
         if (CheckLocalPath(path, directory) != LocalPathState::Present) return {};
-        HANDLE raw = CreateFileW(path.c_str(), READ_CONTROL, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        const auto access = StartupReadPath(path);
+        HANDLE raw = CreateFileW(access.c_str(), READ_CONTROL, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | (directory ? FILE_FLAG_BACKUP_SEMANTICS : 0), nullptr);
         if (raw == INVALID_HANDLE_VALUE) return {};
         const std::unique_ptr<void, SnapshotClose> file(raw);
@@ -1981,6 +2038,7 @@ namespace {
         AclObservation file, parent;
         std::wstring signature = L"Не проверена";
         bool badDigest = false;
+        bool alternateUncertain = false;
     };
     struct StartupContext {
         const RuleConfig& config;
@@ -1996,7 +2054,20 @@ namespace {
         const auto old = ctx.files.find(key);
         if (old != ctx.files.end()) return old->second;
         FileObservation o;
+        const auto access = StartupReadPath(path);
         o.state = CheckLocalPath(path, false);
+        const auto& view = StartupSystemFileView();
+        // A System32 path might belong to a 32-bit launcher. If the native file
+        // is missing but the redirected candidate exists (or cannot be checked),
+        // do not label the configured target as definitely missing.
+        if (o.state == LocalPathState::Missing && !view.wowDirectory.empty() &&
+            InDirectory(path, view.system32)) {
+            const auto alternate = view.wowDirectory + path.substr(view.system32.size());
+            if (CheckLocalPath(alternate, false) != LocalPathState::Missing) {
+                o.state = LocalPathState::Unchecked;
+                o.alternateUncertain = true;
+            }
+        }
         if (o.state == LocalPathState::Present) {
             constexpr DWORD fileWrite = GENERIC_ALL | GENERIC_WRITE | FILE_WRITE_DATA | FILE_APPEND_DATA | DELETE | WRITE_DAC | WRITE_OWNER;
             constexpr DWORD parentWrite = GENERIC_ALL | FILE_DELETE_CHILD | WRITE_DAC | WRITE_OWNER;
@@ -2011,12 +2082,12 @@ namespace {
                 if (ctx.signatures >= 160) { ctx.signatureLimit = true; o.signature = L"Лимит проверки подписей"; }
                 else {
                     WIN32_FILE_ATTRIBUTE_DATA metadata{};
-                    if (GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &metadata) && !metadata.nFileSizeHigh &&
+                    if (GetFileAttributesExW(access.c_str(), GetFileExInfoStandard, &metadata) && !metadata.nFileSizeHigh &&
                         metadata.nFileSizeLow <= 64UL * 1024 * 1024) {
                         ++ctx.signatures;
                         WINTRUST_FILE_INFO info{};
                         info.cbStruct = sizeof(info);
-                        info.pcwszFilePath = path.c_str();
+                        info.pcwszFilePath = access.c_str();
                         WINTRUST_DATA data{};
                         data.cbStruct = sizeof(data);
                         data.dwUIChoice = WTD_UI_NONE;
@@ -2070,6 +2141,14 @@ namespace {
         if (rule.rule) reasons.push_back(MatchDetails(rule));
         std::wstring details = L"Состояние: " + state + L"\r\nИсточник: " + source + L"\r\nОбъект: " +
             (path.empty() ? L"Не определён" : path) + L"\r\n" + note + L"\r\nПодпись: " + info.signature;
+        const auto& systemView = StartupSystemFileView();
+        if (!systemView.wowDirectory.empty() && InDirectory(path, systemView.system32)) {
+            details += L"\r\nSystem32: проверяется нативный системный каталог; фактическая разрядность запуска не определяется.";
+            if (info.alternateUncertain)
+                details += L"\r\nНативный файл не найден; объект в 32-битном каталоге существует или недоступен для проверки. Цель неоднозначна.";
+        }
+        const auto access = StartupReadPath(path);
+        if (!SameName(access, path)) details += L"\r\nПуть чтения (WOW64): " + access;
         details += L"\r\nПрава файла: " + std::wstring(info.file.known ? L"DACL прочитана" : L"Не проверены");
         details += L"\r\nПрава папки: " + std::wstring(info.parent.known ? L"DACL прочитана" : L"Не проверены");
         details += L"\r\nАргументы запуска не выводятся (могут содержать секреты).";
