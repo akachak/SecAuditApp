@@ -1,0 +1,30 @@
+# Visual Studio
+.vs/
+*.user
+*.suo
+*.aps
+*.VC.db
+*.VC.opendb
+
+# Build directories
+x64/
+x86/
+Debug/
+Release/
+Win32/
+[Bb]in/
+[Oo]bj/
+
+# Build artifacts
+*.exe
+*.obj
+*.pdb
+*.ilk
+*.pch
+*.tlog
+*.log
+
+# Local audit data and configuration
+SecAuditRules.tsv
+reports/
+*.tmp
